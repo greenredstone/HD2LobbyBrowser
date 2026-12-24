@@ -1137,8 +1137,8 @@ class SteamLobbies:
         def reap():
             try:
                 process.join(3)
-                except (OSError, ValueError):
-                    pass
+            except (OSError, ValueError):
+                pass
             if process.is_alive():
                 process.terminate()
                 process.join(2)
