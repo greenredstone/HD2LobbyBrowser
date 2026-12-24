@@ -1117,6 +1117,120 @@ class SteamLobbies:
         self.rooms = {}
         self.presence = {}
         self.dll_directory = None
+        # 主进程预热一个尚未初始化 Steam 的一次性查询进程。
+        self._worker_condition = threading.Condition()
+        self._warm_slot = None
+        self._active_worker = None
+        self._warming = False
+        self._worker_error = ""
+        self._worker_closing = False
+
+    @staticmethod
+    def _dispose_worker(process, connection, stop=False):
+        """后台回收进程，避免阻塞大厅结果返回。"""
+        if stop:
+            try:
+                connection.send(("stop", None))
+            except (OSError, EOFError):
+                pass
+
+        def reap():
+            try:
+                process.join(3)
+                except (OSError, ValueError):
+                    pass
+            if process.is_alive():
+                process.terminate()
+                process.join(2)
+            connection.close()
+            if not process.is_alive():
+                process.close()
+        threading.Thread(target=reap, daemon=True).start()
+
+    def warm_worker(self):
+        with self._worker_condition:
+            if self._worker_closing or self._warming:
+                return
+            if self._warm_slot:
+                process, connection = self._warm_slot
+                if process.is_alive():
+                    return
+                self._warm_slot = None
+                self._dispose_worker(process, connection)
+            self._warming = True
+            self._worker_error = ""
+
+        def prepare():
+            process = parent = child = None
+            installed = False
+            try:
+                ctx = multiprocessing.get_context("spawn")
+                parent, child = ctx.Pipe(duplex=True)
+                process = ctx.Process(target=_steam_query_worker, args=(child,), daemon=True)
+                process.start()
+                child.close()
+                child = None
+                if not parent.poll(60) or parent.recv() != ("ready", None):
+                    raise RuntimeError("Steam 查询进程预热失败")
+                with self._worker_condition:
+                    if not self._worker_closing:
+                        self._warm_slot = (process, parent)
+                        installed = True
+            except Exception as exc:
+                with self._worker_condition:
+                    self._worker_error = str(exc)
+            finally:
+                if child is not None:
+                    child.close()
+                if not installed:
+                    if process is not None and process.pid is not None:
+                        self._dispose_worker(process, parent, stop=True)
+                    elif parent is not None:
+                        parent.close()
+                with self._worker_condition:
+                    self._warming = False
+                    self._worker_condition.notify_all()
+
+        threading.Thread(target=prepare, daemon=True).start()
+
+    def _take_worker(self):
+        deadline = time.monotonic() + 65
+        while time.monotonic() < deadline:
+            self.warm_worker()
+            with self._worker_condition:
+                self._worker_condition.wait_for(
+                    lambda: self._warm_slot is not None or not self._warming or self._worker_closing,
+                    timeout=max(0, deadline - time.monotonic()))
+                if self._worker_closing:
+                    raise RuntimeError("大厅浏览器正在关闭")
+                if self._warm_slot:
+                    process, connection = self._warm_slot
+                    self._warm_slot = None
+                    if process.is_alive():
+                        self._active_worker = process
+                        return process, connection
+                    self._dispose_worker(process, connection)
+                elif self._worker_error:
+                    raise RuntimeError(self._worker_error)
+        raise RuntimeError("等待 Steam 查询进程超时")
+
+    def _release_worker(self, process, connection):
+        with self._worker_condition:
+            if self._active_worker is process:
+                self._active_worker = None
+        self._dispose_worker(process, connection)
+
+    def close_worker(self):
+        with self._worker_condition:
+            self._worker_closing = True
+            slot, self._warm_slot = self._warm_slot, None
+            active = self._active_worker
+            self._active_worker = None
+            self._worker_condition.notify_all()
+        if slot:
+            self._dispose_worker(*slot, stop=True)
+        if active and active.is_alive():
+            active.terminate()
 
     def _init(self):
         dll = find_steam_api()
@@ -1303,34 +1417,28 @@ class SteamLobbies:
         """在独立进程中查询，进程退出后释放 Steam 游戏身份。"""
         if not self.lock.acquire(timeout=60):
             return {"ok": False, "error": "上一次查询还没结束"}
-        process = receiver = sender = None
+        process = connection = None
         try:
             selected = planets or self.pick_planets(fronts, diffs)
             options = dict(planets=selected, fronts=fronts, regions=regions, plats=plats,
                            diffs=diffs, hide_nosession=hide_nosession, hide_full=hide_full,
                            target=target, public_only=public_only, platforms=platforms)
-            ctx = multiprocessing.get_context("spawn")
-            receiver, sender = ctx.Pipe(duplex=False)
-            process = ctx.Process(target=_steam_query_worker, args=(sender, options))
             PROGRESS.update({"running": True, "phase": "list", "started": time.time(),
                              "scanned": 0, "total": 0})
-            process.start()
-            sender.close()
+            process, connection = self._take_worker()
+            connection.send(("query", options))
             while True:
-                if receiver.poll(0.25):
-                    kind, payload = receiver.recv()
+                if connection.poll(0.25):
+                    kind, payload = connection.recv()
                     if kind == "progress":
                         PROGRESS.update(payload)
                     elif kind == "result":
                         break
                 elif not process.is_alive():
                     raise RuntimeError("Steam 查询进程意外退出")
-            process.join(10)
-            if process.is_alive():
-                process.terminate()
-                process.join()
-                raise RuntimeError("Steam 查询进程未能退出")
-            res, self.self_id, self.presence, token, expiry = payload
+            self._release_worker(process, connection)
+            process = connection = None
+            res, self.self_id, self.presence, token, expiry, ticket = payload
             if res.get("ok"):
                 # 战争状态由主进程维护，子进程没有 WAR 实例。
                 res["war"] = bool(WAR and WAR.planets)
@@ -1342,23 +1450,20 @@ class SteamLobbies:
                         room["variants"] = WAR.variants(room["planet"])
                 self.rooms = {r["lobby"]: r for r in rooms}
                 if PLATFORM and not platforms:
-                    PLATFORM.token, PLATFORM.token_exp = token, expiry
+                    if token:
+                        PLATFORM.token, PLATFORM.token_exp = token, expiry
                     todo = [r for r in rooms if r.get("host_entity") and not r.get("platform")]
                     gen = ENRICH["gen"] + 1
                     ENRICH.update({"running": bool(todo), "scanned": 0, "total": len(todo), "gen": gen})
                     if todo:
-                        threading.Thread(target=self._enrich_bg, args=(todo, gen), daemon=True).start()
+                        threading.Thread(target=self._enrich_bg, args=(todo, gen, ticket), daemon=True).start()
             return res
         except Exception:
             return {"ok": False, "error": traceback.format_exc(limit=3)}
         finally:
-            if process is not None and process.pid is not None and process.is_alive():
-                process.terminate()
-                process.join()
-            if receiver is not None:
-                receiver.close()
-            if sender is not None:
-                sender.close()
+            if process is not None and connection is not None:
+                self._release_worker(process, connection)
+            self.warm_worker()
             PROGRESS.update({"running": False, "phase": "idle"})
             self.lock.release()
 
@@ -1440,7 +1545,14 @@ class SteamLobbies:
                 if todo:
                     gen = ENRICH["gen"] + 1
                     ENRICH.update({"running": True, "scanned": 0, "total": len(todo), "gen": gen})
-                    PLATFORM.login()              # 票据先在本线程取好，后台只发 HTTP
+                    if WORKER_MODE:
+                        # 只在 Steam 会话内获取票据，PlayFab 请求由主进程后台执行。
+                        try:
+                            PLATFORM.deferred_ticket = PLATFORM._ticket()
+                        except Exception:
+                            pass
+                    else:
+                        PLATFORM.login()
                     if not WORKER_MODE:
                         threading.Thread(target=self._enrich_bg, args=(todo, gen), daemon=True).start()
                 else:
@@ -1467,11 +1579,13 @@ class SteamLobbies:
                     PROGRESS.update({"running": False, "phase": "idle"})
                     self.lock.release()
 
-    def _enrich_bg(self, todo, gen):
+    def _enrich_bg(self, todo, gen, ticket=""):
         """后台补平台/房主名：翻页/再刷新时能直接命中缓存，不拖慢出表。"""
         def stop():
             return gen != ENRICH["gen"]
         try:
+            if ticket:
+                PLATFORM.login(steam_ticket=ticket)
             PLATFORM.enrich(todo, progress=ENRICH, budget=180.0, stop=stop, allow_login=False)
         except Exception:
             pass
@@ -1637,6 +1751,7 @@ class PlatformIndex:
         self.cache = {}          # entity -> (ts, info|None)
         self.token = ""
         self.token_exp = 0
+        self.deferred_ticket = ""
         self.dead_until = 0
         self.err = ""
         self.calls = 0
@@ -1660,7 +1775,7 @@ class PlatformIndex:
             raise RuntimeError("取 Steam 票据失败")
         return buf.raw[:size.value].hex().upper()
 
-    def login(self, force=False):
+    def login(self, force=False, steam_ticket=None):
         # 登录必须串行：并发登录会被 PlayFab 拒绝，且线程间共用同一票据
         with self.lock:
             now = time.time()
@@ -1670,7 +1785,7 @@ class PlatformIndex:
                 return ""                    # 刚失败过，冷却期内不再重试
             try:
                 d = self._post("/Client/LoginWithSteam", {
-                    "TitleId": self.TITLE, "SteamTicket": self._ticket(), "CreateAccount": False,
+                    "TitleId": self.TITLE, "SteamTicket": steam_ticket or self._ticket(), "CreateAccount": False,
                     "InfoRequestParameters": {"GetUserAccountInfo": False}})
                 et = ((d.get("data") or {}).get("EntityToken") or {})
                 token = et.get("EntityToken") or ""
@@ -1817,24 +1932,28 @@ PLATFORM = None       # PlatformIndex，由入口脚本初始化
 WORKER_MODE = False
 
 
-def _steam_query_worker(connection, options):
-    """只在短生命周期的子进程里初始化 Steam。"""
+def _steam_query_worker(connection):
+    """预热阶段只加载模块；收到查询命令后才初始化 Steam。"""
     global PLATFORM, WORKER_MODE
-    WORKER_MODE = True
-    steam = SteamLobbies()
-    PLATFORM = PlatformIndex(steam)
-    stop = threading.Event()
-
-    def report():
-        while not stop.wait(0.25):
-            try:
-                connection.send(("progress", dict(PROGRESS)))
-            except (OSError, EOFError):
-                break
-
-    reporter = threading.Thread(target=report, daemon=True)
-    reporter.start()
     try:
+        connection.send(("ready", None))
+        command, options = connection.recv()
+        if command != "query":
+            return
+        WORKER_MODE = True
+        steam = SteamLobbies()
+        PLATFORM = PlatformIndex(steam)
+        stop = threading.Event()
+
+        def report():
+            while not stop.wait(0.25):
+                try:
+                    connection.send(("progress", dict(PROGRESS)))
+                except (OSError, EOFError):
+                    break
+
+        reporter = threading.Thread(target=report, daemon=True)
+        reporter.start()
         try:
             result = steam._search_in_process(**options)
         except Exception:
@@ -1843,7 +1962,9 @@ def _steam_query_worker(connection, options):
             stop.set()
             reporter.join()
         connection.send(("result", (result, steam.self_id, steam.presence,
-                                    PLATFORM.token, PLATFORM.token_exp)))
+                                    PLATFORM.token, PLATFORM.token_exp, PLATFORM.deferred_ticket)))
+    except (OSError, EOFError):
+        pass
     finally:
         connection.close()
 
@@ -3563,7 +3684,8 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=restart_app, daemon=True).start()
             return self._send(200, json.dumps({"ok": True}, ensure_ascii=False))
         if u.path == "/api/quit":
-            threading.Thread(target=lambda: (time.sleep(0.4), os._exit(0)), daemon=True).start()
+            threading.Thread(target=lambda: (time.sleep(0.4), STEAM.close_worker() if STEAM else None,
+                                             os._exit(0)), daemon=True).start()
             return self._send(200, json.dumps({"ok": True}))
         return self._send(404, json.dumps({"ok": False, "error": "not found"}))
 
@@ -4092,6 +4214,7 @@ def main():
             webbrowser.open(alive)
         return
     STEAM = SteamLobbies()
+    STEAM.warm_worker()
     LATENCY = Latency()
     STATS = PlanetStats()
     FAILS = JoinFailures()
@@ -4116,6 +4239,7 @@ def main():
         pass
     finally:
         srv.server_close()
+        STEAM.close_worker()
         STEAM.shutdown()
 
 

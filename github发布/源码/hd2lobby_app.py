@@ -144,6 +144,7 @@ def start_server():
 def main():
     core.cleanup_old()                  # 清掉上次升级留下的 .old
     core.STEAM = core.SteamLobbies()
+    core.STEAM.warm_worker()
     core.LATENCY = core.Latency()
     core.STATS = core.PlanetStats()
     core.FAILS = core.JoinFailures()
@@ -170,11 +171,11 @@ def main():
     threading.Thread(target=hotkey_thread, daemon=True).start()
     threading.Timer(2.0, bring_forward).start()
 
-    webview.start(gui="edgechromium", debug=False)
     try:
+        webview.start(gui="edgechromium", debug=False)
+    finally:
+        core.STEAM.close_worker()
         core.STEAM.shutdown()
-    except Exception:
-        pass
 
 
 if __name__ == "__main__":
